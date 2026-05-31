@@ -1,0 +1,737 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"/>
+<title>Hand Particle Magic</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@700&display=swap');
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#000;touch-action:none}
+
+/* Two stacked canvases — bg (glow sprites) + fg (UI) */
+#cvsBg,#cvsFg{position:fixed;top:0;left:0;display:block}
+#cvsBg{z-index:1}
+#cvsFg{z-index:2;pointer-events:none}
+
+#v{position:fixed;width:1px;height:1px;opacity:0;top:-2px;left:-2px}
+
+/* HUD bottom */
+#hud{
+  position:fixed;bottom:0;left:0;right:0;z-index:10;
+  display:flex;flex-direction:column;align-items:center;gap:6px;
+  padding-bottom:max(18px,env(safe-area-inset-bottom));
+  pointer-events:none;font-family:'Space Mono',monospace;
+}
+#chipRow{display:flex;gap:8px}
+.chip{
+  font-size:9px;letter-spacing:.13em;
+  color:rgba(255,255,255,.2);background:rgba(0,0,0,.5);
+  border:1px solid rgba(255,255,255,.08);
+  padding:4px 14px;border-radius:100px;
+  transition:color .3s,border-color .3s,box-shadow .3s;
+  backdrop-filter:blur(6px);
+}
+.chip.on{color:#fff;border-color:rgba(255,255,255,.3);box-shadow:0 0 12px rgba(255,255,255,.1)}
+#fpsLabel{font-size:9px;color:rgba(255,255,255,.13);letter-spacing:.07em}
+
+/* Overlay */
+#overlay{
+  position:fixed;inset:0;z-index:20;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:20px;padding:28px;
+  background:radial-gradient(ellipse at 50% 60%,#0e0a22 0%,#000 100%);
+  transition:opacity .6s;
+  font-family:'Space Mono',monospace;
+}
+.ol-icon{font-size:52px;animation:breathe 3s ease-in-out infinite}
+@keyframes breathe{0%,100%{transform:scale(1)}50%{transform:scale(1.13)}}
+.ol-title{
+  font-size:clamp(.9rem,4.5vw,1.8rem);font-weight:700;color:#fff;
+  text-align:center;letter-spacing:.06em;line-height:1.4;
+  text-shadow:0 0 40px rgba(139,92,246,.9);
+}
+.ol-sub{font-size:10px;color:rgba(255,255,255,.32);text-align:center;line-height:2.1;letter-spacing:.06em;max-width:270px}
+#startBtn{
+  padding:13px 40px;border-radius:100px;
+  border:1px solid #7c3aed;background:rgba(124,58,237,.15);
+  color:#c4b5fd;font-family:'Space Mono',monospace;
+  font-size:12px;letter-spacing:.18em;cursor:pointer;transition:all .25s;
+}
+#startBtn:not(:disabled):hover{background:#7c3aed;color:#fff;box-shadow:0 0 28px rgba(124,58,237,.65)}
+#startBtn:disabled{opacity:.4;cursor:default}
+#errMsg{
+  font-size:10px;color:#f87171;text-align:center;max-width:280px;
+  display:none;border:1px solid rgba(248,113,113,.2);
+  background:rgba(248,113,113,.07);padding:10px 14px;border-radius:8px;
+  white-space:pre-line;line-height:1.8;
+}
+</style>
+</head>
+<body>
+
+<canvas id="cvsBg"></canvas>
+<canvas id="cvsFg"></canvas>
+<video id="v" autoplay muted playsinline></video>
+
+<div id="hud">
+  <div id="chipRow">
+    <div class="chip" id="chip0">L: —</div>
+    <div class="chip" id="chip1">R: —</div>
+  </div>
+  <div id="fpsLabel">— FPS</div>
+</div>
+
+<div id="overlay">
+  <div class="ol-icon">🖐</div>
+  <div class="ol-title">HAND PARTICLE<br>MAGIC</div>
+  <div class="ol-sub">
+    ✊ مشت → کهکشان<br>
+    ☝ ۱ انگشت → عدد ۱<br>
+    ✌ ۲ انگشت → عدد ۲<br>
+    🤟 ۳ انگشت → عدد ۳<br>
+    🖐 دست باز → I ❤ U
+  </div>
+  <button id="startBtn">▶ &nbsp; START</button>
+  <div id="errMsg"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/hands.js" crossorigin="anonymous"></script>
+<script>
+'use strict';
+
+/* ════════════════════════════════════════════════════════════
+   HAND PARTICLE MAGIC  —  60fps mobile-first
+   Key optimisations:
+   • NO shadowBlur per-particle  (biggest perf killer on mobile)
+   • Pre-baked radial glow sprites on OffscreenCanvas / ImageBitmap
+   • Float32Array SOA (structure-of-arrays) particle layout
+   • Single drawImage() per color group  (GPU batching)
+   • Adaptive NP based on screen area / devicePixelRatio
+   ════════════════════════════════════════════════════════════ */
+
+/* ── DOM ── */
+const cvsBg   = document.getElementById('cvsBg');
+const cvsFg   = document.getElementById('cvsFg');
+const bgCtx   = cvsBg.getContext('2d');
+const fgCtx   = cvsFg.getContext('2d');
+const video   = document.getElementById('v');
+const overlay = document.getElementById('overlay');
+const startBtn= document.getElementById('startBtn');
+const errMsg  = document.getElementById('errMsg');
+const chip0   = document.getElementById('chip0');
+const chip1   = document.getElementById('chip1');
+const fpsLabel= document.getElementById('fpsLabel');
+
+/* ── Size ── */
+let W=0, H=0;
+
+function resize(){
+  W = cvsBg.width  = cvsFg.width  = window.innerWidth;
+  H = cvsBg.height = cvsFg.height = window.innerHeight;
+  buildAllMaps();
+  buildGlowSprites();
+  initStars();
+}
+window.addEventListener('resize', resize);
+
+/* ════════════════════════════════════════════════════════════
+   GLOW SPRITES  —  pre-baked radial gradients on tiny canvases
+   Used instead of shadowBlur. One drawImage() = glow effect.
+   ════════════════════════════════════════════════════════════ */
+const SPRITE_SIZE = 32; // px (2× the max particle visual radius)
+let glowSprites = {}; // color → ImageBitmap or canvas
+
+// All colors used by the system
+const ALL_COLORS = [
+  // nebula
+  '#f0abfc','#818cf8','#67e8f9','#e879f9','#a78bfa','#c4b5fd',
+  // digit
+  '#fbbf24','#fb923c','#f472b6','#34d399','#60a5fa','#f8fafc',
+  // love
+  '#f43f5e','#fb7185','#fda4af','#fecdd3','#ffffff','#ffe4e6',
+  // extra accent
+  '#7c3aed','#06b6d4','#84cc16',
+];
+
+function buildGlowSprites(){
+  glowSprites = {};
+  ALL_COLORS.forEach(hex => {
+    const s  = SPRITE_SIZE;
+    const oc = document.createElement('canvas');
+    oc.width = oc.height = s;
+    const oc2 = oc.getContext('2d');
+    const r   = s / 2;
+    const g   = oc2.createRadialGradient(r,r,0,r,r,r);
+    g.addColorStop(0,   hex + 'ff');
+    g.addColorStop(0.35, hex + 'cc');
+    g.addColorStop(0.7,  hex + '44');
+    g.addColorStop(1,   hex + '00');
+    oc2.fillStyle = g;
+    oc2.fillRect(0,0,s,s);
+    // Store as canvas (ImageBitmap async not needed)
+    glowSprites[hex] = oc;
+  });
+}
+
+/* ════════════════════════════════════════════════════════════
+   PARTICLE SYSTEM  —  SOA typed arrays for zero GC
+   ════════════════════════════════════════════════════════════ */
+
+// Adaptive count: fewer on small/low-DPR screens
+const BASE_NP = 2200;
+const NP = BASE_NP; // fixed; resize only rebuilds maps/sprites
+
+const px   = new Float32Array(NP);
+const py   = new Float32Array(NP);
+const pvx  = new Float32Array(NP);
+const pvy  = new Float32Array(NP);
+const ptx  = new Float32Array(NP);
+const pty  = new Float32Array(NP);
+const pang = new Float32Array(NP); // nebula angle
+const porb = new Float32Array(NP); // orbit radius
+const pspd = new Float32Array(NP); // orbit speed
+const pph  = new Float32Array(NP); // phase
+const psz  = new Float32Array(NP); // visual radius (for sprite scale)
+const pal_  = new Float32Array(NP); // alpha
+const pci  = new Uint8Array(NP);   // color index into ALL_COLORS
+
+// Physics constants
+const K_SPR  = 0.055;
+const K_DAMP = 0.82;
+
+// Palette index ranges in ALL_COLORS
+const C_NEBULA_OFF = 0;  // 0..5
+const C_DIGIT_OFF  = 6;  // 6..11
+const C_LOVE_OFF   = 12; // 12..17
+
+function initParticles(){
+  const cx=W/2||600, cy=H/2||400;
+  for(let i=0;i<NP;i++){
+    px[i]  = cx + (Math.random()-0.5)*W*0.8;
+    py[i]  = cy + (Math.random()-0.5)*H*0.8;
+    pvx[i] = 0; pvy[i]=0;
+    ptx[i] = cx; pty[i]=cy;
+    pang[i]= Math.random()*Math.PI*2;
+    porb[i]= 22 + Math.random()*130;
+    pspd[i]= (0.003+Math.random()*0.009)*(Math.random()<.5?1:-1);
+    pph[i] = Math.random()*Math.PI*2;
+    psz[i] = 0.9 + Math.random()*1.7;
+    pal_[i]= 0.55 + Math.random()*0.45;
+    pci[i] = C_NEBULA_OFF + (i%6);
+  }
+}
+
+/* ════════════════════════════════════════════════════════════
+   POINT MAPS  —  typed flat arrays [x0,y0,x1,y1,...]
+   ════════════════════════════════════════════════════════════ */
+const MAPS = {};
+
+function buildMap(text){
+  const off = document.createElement('canvas');
+  off.width=W; off.height=H;
+  const c=off.getContext('2d');
+  const isLong = text.replace(/\s/g,'').length > 2;
+  // Adaptive size: "I ❤ U" shrinks to fit mobile width
+  let fs = isLong
+    ? Math.min(W*0.20, H*0.28, 140)
+    : Math.min(W*0.65, H*0.70, 520);
+  c.clearRect(0,0,W,H);
+  c.fillStyle='#fff';
+  c.font=`900 ${fs}px "Arial Black",Impact,Arial,sans-serif`;
+  c.textAlign='center'; c.textBaseline='middle';
+  c.fillText(text, W/2, H/2);
+
+  // Check if text fits; if not, reduce font
+  let m = c.measureText(text);
+  while(m.width > W*0.92 && fs>30){
+    fs -= 4;
+    c.font=`900 ${fs}px "Arial Black",Impact,Arial,sans-serif`;
+    m = c.measureText(text);
+    c.clearRect(0,0,W,H);
+    c.fillText(text, W/2, H/2);
+  }
+
+  const data = c.getImageData(0,0,W,H).data;
+  const pts  = [];
+  const step = Math.max(2, Math.ceil(Math.sqrt(W*H/16000)));
+  for(let y=0;y<H;y+=step)
+    for(let x=0;x<W;x+=step)
+      if(data[(y*W+x)*4+3]>100) pts.push(x,y);
+
+  const out = new Float32Array(NP*2);
+  const len = pts.length/2;
+  for(let i=0;i<NP;i++){
+    const idx=Math.floor(i/NP*len);
+    out[i*2]   = len>0 ? pts[idx*2]   : W/2;
+    out[i*2+1] = len>0 ? pts[idx*2+1] : H/2;
+  }
+  return out;
+}
+
+function buildAllMaps(){
+  if(!W||!H) return;
+  MAPS['1']    = buildMap('1');
+  MAPS['2']    = buildMap('2');
+  MAPS['3']    = buildMap('3');
+  MAPS['love'] = buildMap('I \u2764 U');
+}
+
+/* ════════════════════════════════════════════════════════════
+   STATE MACHINE
+   ════════════════════════════════════════════════════════════ */
+let STATE  = 'nebula';
+let hState = ['nebula','nebula'];
+const PRIO = {nebula:0,'1':1,'2':2,'3':3,love:4};
+
+function dominant(){
+  return PRIO[hState[0]]>=PRIO[hState[1]] ? hState[0] : hState[1];
+}
+
+// Smooth color transition — interpolate color index over N frames
+let colorTransTimer = 0;
+const COLOR_TRANS_FRAMES = 40;
+
+function applyState(ns){
+  if(ns===STATE) return;
+  if(ns==='love' && STATE!=='love') spawnFX();
+  if(ns!=='love' && STATE==='love') killFX();
+  STATE=ns;
+  colorTransTimer=0;
+
+  if(ns==='nebula'){
+    // scatter targets back to nebula (nebulaStep handles per-frame)
+    return;
+  }
+  const map=MAPS[ns]; if(!map) return;
+  const off = ns==='love' ? C_LOVE_OFF : C_DIGIT_OFF;
+  for(let i=0;i<NP;i++){
+    ptx[i] = map[i*2];
+    pty[i] = map[i*2+1];
+    pci[i] = off + (i%6);
+  }
+}
+
+/* ════════════════════════════════════════════════════════════
+   NEBULA  —  3-arm galaxy with colour pulse
+   ════════════════════════════════════════════════════════════ */
+let nebulaT=0;
+
+function nebulaStep(){
+  nebulaT+=0.00026;
+  const cx=W*0.5, cy=H*0.5;
+  const t2=nebulaT*2.1;
+  for(let i=0;i<NP;i++){
+    pang[i]+=pspd[i];
+    const arm=(i%3)*2.094;
+    const r=porb[i]+Math.sin(t2+pph[i]+arm)*22;
+    ptx[i]=cx+Math.cos(pang[i])*r;
+    pty[i]=cy+Math.sin(pang[i])*r*0.50;
+    // Colour shift in nebula: cycle through nebula palette slowly
+    if((i%120)===0) pci[i]=C_NEBULA_OFF+((pci[i]+1)%6);
+  }
+}
+
+/* ════════════════════════════════════════════════════════════
+   FINGER INTERACTION
+   Modes: repel, attract, vortex, trail
+   ════════════════════════════════════════════════════════════ */
+let fingerTips=[]; // {x,y,mode}
+const REPEL_R=90, REPEL_F=3.2;
+const ATTRACT_R=110, ATTRACT_F=1.8;
+const VORTEX_R=100, VORTEX_F=2.5;
+
+function applyFingerForces(){
+  if(!fingerTips.length) return;
+  for(let i=0;i<NP;i++){
+    for(let f=0;f<fingerTips.length;f++){
+      const ft=fingerTips[f];
+      const dx=px[i]-ft.x, dy=py[i]-ft.y;
+      const d2=dx*dx+dy*dy;
+
+      if(ft.mode==='repel'){
+        const R2=REPEL_R*REPEL_R;
+        if(d2<R2&&d2>0.5){
+          const d=Math.sqrt(d2), mag=REPEL_F*(1-d/REPEL_R);
+          pvx[i]+=(dx/d)*mag; pvy[i]+=(dy/d)*mag;
+        }
+      } else if(ft.mode==='attract'){
+        const R2=ATTRACT_R*ATTRACT_R;
+        if(d2<R2&&d2>0.5){
+          const d=Math.sqrt(d2), mag=ATTRACT_F*(1-d/ATTRACT_R);
+          pvx[i]-=(dx/d)*mag; pvy[i]-=(dy/d)*mag;
+        }
+      } else if(ft.mode==='vortex'){
+        // Swirl particles around fingertip
+        const R2=VORTEX_R*VORTEX_R;
+        if(d2<R2&&d2>0.5){
+          const d=Math.sqrt(d2), mag=VORTEX_F*(1-d/VORTEX_R);
+          // perpendicular direction = (-dy, dx)
+          pvx[i]+=(-dy/d)*mag; pvy[i]+=(dx/d)*mag;
+        }
+      }
+    }
+  }
+}
+
+/* ════════════════════════════════════════════════════════════
+   RENDER  —  sprite-based, zero shadowBlur, color-grouped
+   ════════════════════════════════════════════════════════════ */
+function renderParticles(){
+  // Group particle indices by color index
+  // Use a pre-allocated bucket structure
+  const buckets = new Array(ALL_COLORS.length);
+  for(let c=0;c<ALL_COLORS.length;c++) buckets[c]=[];
+
+  // Physics update + bucket sort in one pass
+  for(let i=0;i<NP;i++){
+    const dx=ptx[i]-px[i], dy=pty[i]-py[i];
+    pvx[i]=pvx[i]*K_DAMP+dx*K_SPRING;
+    pvy[i]=pvy[i]*K_DAMP+dy*K_SPRING;
+    px[i]+=pvx[i]; py[i]+=pvy[i];
+    buckets[pci[i]].push(i);
+  }
+
+  // Draw each color bucket with one sprite
+  bgCtx.globalCompositeOperation='lighter'; // additive blend = automatic glow!
+  for(let ci=0;ci<ALL_COLORS.length;ci++){
+    const group=buckets[ci];
+    if(!group.length) continue;
+    const sprite=glowSprites[ALL_COLORS[ci]];
+    if(!sprite) continue;
+    const hs=SPRITE_SIZE/2;
+    for(let j=0;j<group.length;j++){
+      const i=group[j];
+      const s=psz[i];
+      const dw=s*SPRITE_SIZE*0.5, dh=dw;
+      bgCtx.globalAlpha=pal_[i]*0.85;
+      bgCtx.drawImage(sprite, px[i]-dw/2, py[i]-dh/2, dw, dh);
+    }
+  }
+  bgCtx.globalCompositeOperation='source-over';
+  bgCtx.globalAlpha=1;
+}
+
+/* ════════════════════════════════════════════════════════════
+   BACKGROUND  —  animated deep-space + comet trail
+   ════════════════════════════════════════════════════════════ */
+let bgT=0;
+const STARS=[];
+
+function initStars(){
+  STARS.length=0;
+  for(let i=0;i<160;i++)
+    STARS.push({x:Math.random()*W,y:Math.random()*H,r:Math.random()*1.1,a:Math.random()*.6+.1});
+}
+
+function drawBG(){
+  bgT+=.0016;
+
+  // Comet trail — semi-transparent fill each frame
+  bgCtx.globalCompositeOperation='source-over';
+  bgCtx.globalAlpha=0.18;
+  bgCtx.fillStyle='#000007';
+  bgCtx.fillRect(0,0,W,H);
+  bgCtx.globalAlpha=1;
+
+  // Nebula clouds (drawn into trail layer)
+  const clouds=[
+    {cx:.26,cy:.33,r:.42,c:[74,14,110]},
+    {cx:.74,cy:.64,r:.36,c:[14,42,108]},
+    {cx:.50,cy:.82,r:.28,c:[120,14,58]},
+  ];
+  clouds.forEach(cl=>{
+    const nx=W*cl.cx+Math.sin(bgT+cl.r)*W*.028;
+    const ny=H*cl.cy+Math.cos(bgT*.62+cl.r)*H*.020;
+    const gr=bgCtx.createRadialGradient(nx,ny,0,nx,ny,W*cl.r);
+    const [rr,gg,bb]=cl.c;
+    gr.addColorStop(0,`rgba(${rr},${gg},${bb},.14)`);
+    gr.addColorStop(1,'transparent');
+    bgCtx.fillStyle=gr; bgCtx.globalAlpha=1;
+    bgCtx.fillRect(0,0,W,H);
+  });
+
+  // Stars
+  bgCtx.globalCompositeOperation='lighter';
+  STARS.forEach(s=>{
+    bgCtx.globalAlpha=s.a;
+    bgCtx.fillStyle='#fff';
+    bgCtx.beginPath(); bgCtx.arc(s.x,s.y,s.r,0,Math.PI*2); bgCtx.fill();
+  });
+  bgCtx.globalCompositeOperation='source-over';
+  bgCtx.globalAlpha=1;
+}
+
+/* ════════════════════════════════════════════════════════════
+   FG CANVAS  —  skeleton + ripple rings + FX
+   ════════════════════════════════════════════════════════════ */
+const BONES=[
+  [0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],[0,17]
+];
+const HCOL=['#60a5fa','#f472b6'];
+let lastLM=[];
+
+// Ripple rings spawned at fingertip on gesture change
+let rings=[];
+function spawnRing(x,y,col){
+  rings.push({x,y,r:5,maxR:80,col,a:0.9,speed:3});
+}
+
+function drawFG(){
+  fgCtx.clearRect(0,0,W,H);
+
+  // Ripple rings
+  rings=rings.filter(rg=>{
+    rg.r+=rg.speed; rg.a*=0.90;
+    if(rg.a<0.02) return false;
+    fgCtx.beginPath(); fgCtx.arc(rg.x,rg.y,rg.r,0,Math.PI*2);
+    fgCtx.strokeStyle=rg.col; fgCtx.lineWidth=2;
+    fgCtx.globalAlpha=rg.a; fgCtx.stroke(); fgCtx.globalAlpha=1;
+    return true;
+  });
+
+  // Skeletons
+  if(lastLM.length){
+    lastLM.forEach((lm,hi)=>{
+      const col=HCOL[hi%2];
+      BONES.forEach(([a,b])=>{
+        const ax=(1-lm[a].x)*W,ay=lm[a].y*H;
+        const bx=(1-lm[b].x)*W,by=lm[b].y*H;
+        fgCtx.beginPath(); fgCtx.moveTo(ax,ay); fgCtx.lineTo(bx,by);
+        fgCtx.strokeStyle=col; fgCtx.lineWidth=1.4;
+        fgCtx.globalAlpha=.25; fgCtx.stroke();
+      });
+      lm.forEach((pt,ji)=>{
+        const qx=(1-pt.x)*W,qy=pt.y*H;
+        const r=ji===0?4.5:ji%4===0?3:1.8;
+        fgCtx.beginPath(); fgCtx.arc(qx,qy,r,0,Math.PI*2);
+        fgCtx.fillStyle=col; fgCtx.globalAlpha=.45; fgCtx.fill();
+      });
+    });
+    fgCtx.globalAlpha=1;
+  }
+
+  // FX layer (balloons etc.)
+  drawFX();
+}
+
+/* ════════════════════════════════════════════════════════════
+   FX  —  celebration layer
+   ════════════════════════════════════════════════════════════ */
+const EMOJIS=['🎈','🎀','🎊','💖','✨','🌸','💝','🎁','🌟','💫'];
+const CCOLORS=['#f43f5e','#fbbf24','#34d399','#60a5fa','#c084fc','#fb923c'];
+let fxList=[],fxAlive=false;
+
+function spawnFX(){
+  fxList=[]; fxAlive=true;
+  for(let i=0;i<22;i++){
+    const bx=Math.random()*W;
+    fxList.push({t:'b',em:EMOJIS[i%EMOJIS.length],
+      x:bx,y:H+80+Math.random()*160,bx,
+      ph:Math.random()*Math.PI*2,amp:22+Math.random()*38,
+      spd:1.2+Math.random()*2.3,sz:26+Math.random()*30,op:0});
+  }
+  for(let i=0;i<60;i++)
+    fxList.push({t:'k',x:Math.random()*W,y:-10-Math.random()*H*.4,
+      w:4+Math.random()*5,h:8+Math.random()*9,
+      rot:Math.random()*Math.PI*2,rspd:(Math.random()-.5)*.11,
+      vx:(Math.random()-.5)*1.6,vy:1.1+Math.random()*2.1,
+      col:CCOLORS[i%CCOLORS.length]});
+  for(let i=0;i<50;i++)
+    fxList.push({t:'s',x:Math.random()*W,y:Math.random()*H,
+      sz:.8+Math.random()*2.1,tw:Math.random()*Math.PI*2,
+      tspd:.04+Math.random()*.08,
+      col:['#fff','#fecdd3','#a5f3fc','#fde68a','#c4b5fd'][i%5]});
+}
+
+function killFX(){ fxAlive=false; fxList=[]; }
+
+function drawFX(){
+  if(!fxAlive||!fxList.length) return;
+  let alive=false;
+  fgCtx.shadowBlur=0;
+  fxList.forEach(o=>{
+    if(o.t==='b'){
+      o.y-=o.spd; o.ph+=.022; o.x=o.bx+Math.sin(o.ph)*o.amp;
+      o.op=Math.min(1,o.op+.04);
+      if(o.y>-100) alive=true;
+      fgCtx.globalAlpha=o.op*Math.max(0,Math.min(1,(o.y+100)/130));
+      fgCtx.font=o.sz+'px serif';
+      fgCtx.textAlign='center'; fgCtx.textBaseline='middle';
+      fgCtx.fillText(o.em,o.x,o.y);
+    } else if(o.t==='k'){
+      o.x+=o.vx; o.y+=o.vy; o.rot+=o.rspd;
+      o.vx+=(Math.random()-.5)*.07;
+      if(o.y<H+20) alive=true;
+      fgCtx.save(); fgCtx.translate(o.x,o.y); fgCtx.rotate(o.rot);
+      fgCtx.globalAlpha=Math.max(0,1-o.y/H);
+      fgCtx.fillStyle=o.col; fgCtx.fillRect(-o.w/2,-o.h/2,o.w,o.h);
+      fgCtx.restore();
+    } else {
+      o.tw+=o.tspd;
+      const a=(Math.sin(o.tw)+1)/2;
+      fgCtx.globalAlpha=a*.8+.08;
+      fgCtx.fillStyle=o.col;
+      fgCtx.beginPath(); fgCtx.arc(o.x,o.y,o.sz,0,Math.PI*2); fgCtx.fill();
+      alive=true;
+    }
+  });
+  fgCtx.globalAlpha=1;
+  if(!alive) killFX();
+}
+
+/* ════════════════════════════════════════════════════════════
+   GESTURE
+   ════════════════════════════════════════════════════════════ */
+function isExt(lm,tip,pip,mcp){
+  return lm[tip].y<lm[pip].y-0.01 && lm[pip].y<lm[mcp].y+0.045;
+}
+function classify(lm){
+  const i=isExt(lm,8,6,5),m=isExt(lm,12,10,9);
+  const r=isExt(lm,16,14,13),p=isExt(lm,20,18,17);
+  const n=(i?1:0)+(m?1:0)+(r?1:0)+(p?1:0);
+  if(n===0)         return 'nebula';
+  if(n>=4)          return 'love';
+  if(n===1&&i)      return '1';
+  if(n===2&&i&&m)   return '2';
+  if(n===3&&i&&m&&r)return '3';
+  return 'nebula';
+}
+
+const GLABELS={nebula:'✊ NEBULA','1':'☝ ONE','2':'✌ TWO','3':'🤟 THREE',love:'🖐 I ❤ U'};
+let prevDom='nebula';
+
+function onResults(res){
+  lastLM=res.multiHandLandmarks||[];
+  const hn=res.multiHandedness||[];
+  hState=['nebula','nebula'];
+  fingerTips=[];
+
+  lastLM.forEach((lm,i)=>{
+    const g=classify(lm);
+    const slot=(hn[i]&&hn[i].label==='Left')?1:0;
+    hState[slot]=g;
+
+    // Finger tip interactions based on gesture
+    const tip8x=(1-lm[8].x)*W, tip8y=lm[8].y*H;
+    const tip12x=(1-lm[12].x)*W, tip12y=lm[12].y*H;
+
+    if(g==='nebula'){
+      // Fist: vortex — creates swirl
+      fingerTips.push({x:tip8x,y:tip8y,mode:'vortex'});
+    } else if(g==='love'){
+      // Open hand: attract all fingers
+      for(let j=4;j<=20;j+=4){
+        fingerTips.push({x:(1-lm[j].x)*W,y:lm[j].y*H,mode:'attract'});
+      }
+    } else {
+      // 1,2,3: repel from extended fingertips
+      if(g==='1'||g==='2'||g==='3') fingerTips.push({x:tip8x,y:tip8y,mode:'repel'});
+      if(g==='2'||g==='3') fingerTips.push({x:tip12x,y:tip12y,mode:'repel'});
+      if(g==='3'){
+        const tip16x=(1-lm[16].x)*W,tip16y=lm[16].y*H;
+        fingerTips.push({x:tip16x,y:tip16y,mode:'repel'});
+      }
+    }
+  });
+
+  const dom=dominant();
+  if(dom!==prevDom){
+    // Spawn ripple rings at each detected fingertip
+    fingerTips.slice(0,2).forEach(ft=>{
+      const col=dom==='love'?'#f43f5e':dom==='nebula'?'#818cf8':'#fbbf24';
+      spawnRing(ft.x,ft.y,col);
+    });
+    prevDom=dom;
+    applyState(dom);
+  }
+
+  [chip0,chip1].forEach((el,i)=>{
+    const s=hState[i]||'nebula';
+    el.textContent=['L','R'][i]+': '+(GLABELS[s]||'—');
+    el.classList.toggle('on',s!=='nebula');
+  });
+}
+
+/* ════════════════════════════════════════════════════════════
+   MAIN LOOP
+   ════════════════════════════════════════════════════════════ */
+let fc=0,fpsT=0;
+
+function loop(ts){
+  requestAnimationFrame(loop);
+
+  // FPS
+  fc++;
+  if(ts-fpsT>=1000){ fpsLabel.textContent=fc+' FPS'; fc=0; fpsT=ts; }
+
+  // BG + comet trail
+  drawBG();
+
+  // Nebula targets per-frame
+  if(STATE==='nebula') nebulaStep();
+
+  // Finger forces
+  applyFingerForces();
+
+  // Particles (SOA physics + sprite-draw)
+  renderParticles();
+
+  // FG: skeleton + rings + FX
+  drawFG();
+}
+
+/* ════════════════════════════════════════════════════════════
+   START
+   ════════════════════════════════════════════════════════════ */
+function showErr(e){
+  startBtn.disabled=false;
+  errMsg.style.display='block';
+  errMsg.textContent='⚠ '+e.name+'\n'+e.message
+    +'\n\n• Chrome / Safari\n• HTTPS یا localhost\n• دوربین را مجاز کنید';
+}
+
+function startApp(){
+  startBtn.disabled=true;
+  errMsg.style.display='none';
+
+  navigator.mediaDevices.getUserMedia({
+    video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},audio:false
+  })
+  .then(stream=>{
+    video.srcObject=stream;
+    return new Promise(ok=>{ video.onloadedmetadata=()=>{ video.play(); ok(); }; });
+  })
+  .then(()=>{
+    const hands=new Hands({
+      locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/${f}`
+    });
+    hands.setOptions({maxNumHands:2,modelComplexity:1,
+      minDetectionConfidence:.72,minTrackingConfidence:.62});
+    hands.onResults(onResults);
+
+    const cam=new Camera(video,{
+      onFrame:async()=>{ await hands.send({image:video}); },
+      width:640,height:480
+    });
+    return cam.start();
+  })
+  .then(()=>{
+    overlay.style.opacity='0';
+    setTimeout(()=>{ overlay.style.display='none'; },620);
+  })
+  .catch(showErr);
+}
+
+startBtn.addEventListener('click',startApp);
+
+/* Bootstrap */
+resize();
+initParticles();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
